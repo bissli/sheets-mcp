@@ -25,7 +25,7 @@ DEFAULT_ROWS = 1000
 DEFAULT_COLUMNS = 26
 OWNER_EMAIL = 'me@example.com'
 MODIFIED_TIME = '2024-01-01T00:00:00.000Z'
-PRIVATE_KEYS = {'tabs', 'nextSheetId', 'namedRanges'}
+PRIVATE_KEYS = {'tabs', 'nextSheetId', 'namedRanges', 'content'}
 IGNORED_KWARGS = {
     'fields',
     'supportsAllDrives',
@@ -541,6 +541,9 @@ class FakeSpreadsheets:
         spreadsheet = self.fake.spreadsheet(spreadsheetId)
         body = spreadsheet_body(spreadsheet)
         if ranges is None:
+            for sheet, tab in zip(body['sheets'], spreadsheet['tabs']):
+                sheet['developerMetadata'] = copy.deepcopy(
+                    tab.get('developerMetadata', []))
             return body
         values = FakeValues(self.fake)
         body['sheets'] = []
@@ -584,6 +587,9 @@ class FakeSpreadsheets:
             'deleteDimension': self.delete_dimension,
             'moveDimension': self.move_dimension,
             'appendDimension': self.append_dimension,
+            'appendCells': self.append_cells,
+            'createDeveloperMetadata': self.create_developer_metadata,
+            'deleteDeveloperMetadata': self.delete_developer_metadata,
             }
         replies = []
         for request in body['requests']:
@@ -593,6 +599,43 @@ class FakeSpreadsheets:
             else:
                 replies.append({})
         return {'spreadsheetId': spreadsheetId, 'replies': replies}
+
+    def append_cells(self, spreadsheet: dict, payload: dict) -> dict:
+        """Apply appendCells: rows after the last row with a value, from A.
+        """
+        tab = find_tab(spreadsheet, payload['sheetId'])
+        top = max((row_index for row_index, _ in tab['cells']), default=-1) + 1
+        rows = []
+        for row in payload['rows']:
+            stored = []
+            for cell in row.get('values', []):
+                (kind, value), = cell.get('userEnteredValue', {'': ''}).items()
+                stored.append(RawText(value) if kind == 'stringValue' else value)
+            rows.append(stored)
+        grid = tab['properties']['gridProperties']
+        grid['rowCount'] = max(grid['rowCount'], top + len(rows))
+        fill_cells(tab, rows, top, 0, parse=False)
+        return {}
+
+    def create_developer_metadata(self, spreadsheet: dict, payload: dict) -> dict:
+        """Apply createDeveloperMetadata on a sheet location.
+        """
+        entry = copy.deepcopy(payload['developerMetadata'])
+        entry['metadataId'] = next(self.fake.counter)
+        tab = find_tab(spreadsheet, entry['location']['sheetId'])
+        tab.setdefault('developerMetadata', []).append(entry)
+        return {'createDeveloperMetadata': {'developerMetadata': entry}}
+
+    def delete_developer_metadata(self, spreadsheet: dict, payload: dict) -> dict:
+        """Apply deleteDeveloperMetadata by metadataId.
+        """
+        wanted = payload['dataFilter']['developerMetadataLookup']['metadataId']
+        for tab in spreadsheet['tabs']:
+            tab['developerMetadata'] = [
+                entry for entry in tab.get('developerMetadata', [])
+                if entry['metadataId'] != wanted
+                ]
+        return {}
 
     def add_sheet(self, spreadsheet: dict, payload: dict) -> dict:
         """Apply addSheet.
@@ -1036,7 +1079,16 @@ class FakeFiles:
         mime_type = body.get('mimeType', 'application/octet-stream')
         parents = body.get('parents')
         if mime_type != SHEET_MIME or media_body is None:
-            return public(self.fake.new_file(name, mime_type, parents))
+            file = self.fake.new_file(name, mime_type, parents)
+            if media_body is not None:
+                file['content'] = media_body.getbytes(0, media_body.size())
+                if 'mimeType' in body:
+                    file['importedFrom'] = media_body.mimetype()
+                else:
+                    file['mimeType'] = media_body.mimetype()
+            if 'appProperties' in body:
+                file['appProperties'] = dict(body['appProperties'])
+            return public(file)
         source_type = media_body.mimetype()
         rows = []
         if source_type == 'text/csv':
@@ -1045,6 +1097,8 @@ class FakeFiles:
         tab = seeded_tab('Sheet1', 0, rows, parse=True)
         file = self.fake.new_file(name, mime_type, parents, [tab])
         file['importedFrom'] = source_type
+        if 'appProperties' in body:
+            file['appProperties'] = dict(body['appProperties'])
         return public(file)
 
     @lazy

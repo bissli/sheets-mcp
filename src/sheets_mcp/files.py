@@ -231,7 +231,8 @@ def create_spreadsheet(
         clients: Clients,
         title: str,
         folder_id: str | None = None,
-        tabs: list[str] | None = None) -> dict:
+        tabs: list[str] | None = None,
+        app_properties: dict[str, str] | None = None) -> dict:
     """Create an empty spreadsheet.
 
     Parameters
@@ -244,6 +245,8 @@ def create_spreadsheet(
     tabs : list of str, optional
         Tab titles in order. Omitted, the spreadsheet has one tab,
         'Sheet1'.
+    app_properties : dict of str to str, optional
+        Drive appProperties, as create_folder takes them.
 
     Returns
     -------
@@ -259,6 +262,8 @@ def create_spreadsheet(
     body = {'name': title, 'mimeType': SHEET_MIME}
     if folder_id:
         body['parents'] = [folder_id]
+    if app_properties:
+        body['appProperties'] = app_properties
     created = clients.drive.files().create(
         body=body, fields=FILE_FIELDS, **DRIVE_FLAGS).execute()
     if tabs:
@@ -680,7 +685,8 @@ def import_bytes(
         data: bytes,
         mime_type: str,
         title: str,
-        folder_id: str) -> dict:
+        folder_id: str,
+        app_properties: dict[str, str] | None = None) -> dict:
     """Upload file contents held in memory as a new spreadsheet.
 
     Parameters
@@ -696,6 +702,8 @@ def import_bytes(
         Name of the spreadsheet.
     folder_id : str
         Folder to create it in.
+    app_properties : dict of str to str, optional
+        Drive appProperties, as create_folder takes them.
 
     Returns
     -------
@@ -703,8 +711,11 @@ def import_bytes(
         'spreadsheet_id', 'title' and 'url', as import_file gives.
     """
     upload = MediaIoBaseUpload(io.BytesIO(data), mimetype=mime_type, resumable=True)
+    body = {'name': title, 'mimeType': SHEET_MIME, 'parents': [folder_id]}
+    if app_properties:
+        body['appProperties'] = app_properties
     created = clients.drive.files().create(
-        body={'name': title, 'mimeType': SHEET_MIME, 'parents': [folder_id]},
+        body=body,
         media_body=upload,
         fields=FILE_FIELDS,
         **DRIVE_FLAGS).execute()
@@ -713,6 +724,61 @@ def import_bytes(
         'title': created['name'],
         'url': created.get('webViewLink'),
         }
+
+
+def upload_bytes(
+        clients: Clients,
+        data: bytes,
+        mime_type: str,
+        name: str,
+        folder_id: str,
+        google_mime: str | None = None,
+        app_properties: dict[str, str] | None = None) -> dict:
+    """Upload file contents held in memory as a new Drive file of any type.
+
+    Parameters
+    ----------
+    clients : Clients
+        Google clients.
+    data : bytes
+        The file's contents. Nothing checks them before upload, so screen
+        untrusted contents first.
+    mime_type : str
+        Type of data, such as 'application/pdf'.
+    name : str
+        Name of the new file.
+    folder_id : str
+        Folder to create it in.
+    google_mime : str, optional
+        A Google type to convert to, such as
+        'application/vnd.google-apps.document' for a Google Doc made from
+        text/plain. Omitted, Drive keeps data as it is, under mime_type.
+    app_properties : dict of str to str, optional
+        Drive appProperties, as create_folder takes them.
+
+    Returns
+    -------
+    dict
+        The file as list_files describes it.
+
+    Examples
+    --------
+    upload_bytes(data=pdf, mime_type='application/pdf', name='report.pdf',
+                 folder_id='0Fld')
+    -> {'id': '1Pdf', 'name': 'report.pdf', 'kind': 'application/pdf', ...}
+    """
+    body = {'name': name, 'parents': [folder_id]}
+    if google_mime:
+        body['mimeType'] = google_mime
+    if app_properties:
+        body['appProperties'] = app_properties
+    created = clients.drive.files().create(
+        body=body,
+        media_body=MediaIoBaseUpload(
+            io.BytesIO(data), mimetype=mime_type, resumable=True),
+        fields=FILE_FIELDS,
+        **DRIVE_FLAGS).execute()
+    return file_summary(created)
 
 
 def export_spreadsheet(

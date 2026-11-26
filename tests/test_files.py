@@ -356,3 +356,39 @@ def test_create_folder_sends_app_properties():
         'parents': ['p1'],
         'appProperties': {'owner': 'x1'},
         }]
+
+
+def test_upload_bytes_keeps_or_converts_type(fake, clients):
+    """Verify upload_bytes stores data under its own type, or converts it
+    when google_mime is given, with appProperties and the parent set.
+
+    Mutation: google_mime ignored, or app_properties or parents dropped.
+    Oracle: a seeded folder; the fake records the upload type it converted.
+    """
+    folder = fake.add_folder('Reports')
+    kept = files.upload_bytes(
+        clients, b'%PDF-1.7', 'application/pdf', 'r.pdf', folder,
+        app_properties={'tag': 'a'})
+    doc = files.upload_bytes(
+        clients, b'hello', 'text/plain', 'note', folder,
+        google_mime='application/vnd.google-apps.document')
+    assert kept['kind'] == 'application/pdf'
+    assert fake.files[kept['id']]['appProperties'] == {'tag': 'a'}
+    assert fake.files[kept['id']]['parents'] == [folder]
+    assert fake.files[doc['id']]['mimeType'] == 'application/vnd.google-apps.document'
+    assert fake.files[doc['id']]['importedFrom'] == 'text/plain'
+
+
+def test_create_spreadsheet_and_import_bytes_set_app_properties(fake, clients):
+    """Verify both creators put app_properties on the new spreadsheet.
+
+    Mutation: appProperties left out of either create body.
+    Oracle: the fake stores the body's appProperties.
+    """
+    folder = fake.add_folder('Books')
+    made = files.create_spreadsheet(
+        clients, 'Book', folder, app_properties={'tag': 'b'})
+    imported = files.import_bytes(
+        clients, b'a\n', 'text/csv', 'Csv', folder, app_properties={'tag': 'c'})
+    assert fake.files[made['spreadsheet_id']]['appProperties'] == {'tag': 'b'}
+    assert fake.files[imported['spreadsheet_id']]['appProperties'] == {'tag': 'c'}

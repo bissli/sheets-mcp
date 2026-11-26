@@ -236,3 +236,72 @@ def test_write_blocks_sends_named_range_unchanged():
             'data': [{'range': 'STATUS', 'values': [['=done']]}],
             },
         }]
+
+
+def test_append_rows_once_skips_a_key_it_holds(fake, clients):
+    """Verify a second append with the same key writes nothing, and another
+    key appends.
+
+    Mutation: the key check skipped, or keys matched across tabs.
+    Oracle: hand-built rows; the tab holds each row once per key.
+    """
+    book = fake.add_spreadsheet('Book', {'Log': [['day']], 'Other': [['x']]})
+    first = values.append_rows_once(clients, book, 'Log', [['mon']], 'run-1')
+    again = values.append_rows_once(clients, book, 'Log', [['mon']], 'run-1')
+    values.append_rows_once(clients, book, 'Other', [['y']], 'run-1')
+    values.append_rows_once(clients, book, 'Log', [['tue']], 'run-2')
+    assert first == {'updated_rows': 1, 'already_appended': False}
+    assert again == {'updated_rows': 0, 'already_appended': True}
+    assert fake.cells(book, 'Log') == [['day'], ['mon'], ['tue']]
+    assert fake.cells(book, 'Other') == [['x'], ['y']]
+
+
+def test_append_rows_once_stores_formula_text_raw(fake, clients):
+    """Verify a string starting with '=' is stored as text, never a formula.
+
+    Mutation: formulaValue in place of stringValue, or the string parsed.
+    Oracle: the fake stores a stringValue as RawText.
+    """
+    book = fake.add_spreadsheet('Book', {'Log': [['link']]})
+    values.append_rows_once(
+        clients, book, 'Log', [['=HYPERLINK("https://example.com")', 3]], 'run-1')
+    stored = fake.cells(book, 'Log')[1]
+    assert type(stored[0]).__name__ == 'RawText'
+    assert stored[1] == 3
+
+
+def test_append_rows_once_drops_oldest_key_past_cap(fake, clients, monkeypatch):
+    """Verify the tab keeps the newest APPEND_KEYS_KEPT keys and drops the
+    oldest.
+
+    Mutation: dropping the newest key, or never dropping one.
+    Oracle: a cap of 2 and three keys, so only the first appends again.
+    """
+    monkeypatch.setattr(values, 'APPEND_KEYS_KEPT', 2)
+    book = fake.add_spreadsheet('Book', {'Log': [['n']]})
+    for key in ['a', 'b', 'c']:
+        values.append_rows_once(clients, book, 'Log', [[key]], key)
+    assert values.append_rows_once(
+        clients, book, 'Log', [['c']], 'c')['already_appended'] is True
+    assert values.append_rows_once(
+        clients, book, 'Log', [['a']], 'a')['already_appended'] is False
+
+
+def test_append_rows_once_sees_keys_sharing_a_sequence(fake, clients):
+    """Verify a key still blocks a retry when another key took the same
+    sequence number, as two appends in flight at once can.
+
+    Mutation: kept keys held in a dict by sequence, so the later entry
+    hides the earlier key.
+    Oracle: two hand-built entries with sequence 1, the first for 'a'.
+    """
+    book = fake.add_spreadsheet('Book', {'Log': [['n']]})
+    values.append_rows_once(clients, book, 'Log', [['a']], 'a')
+    tab = fake.spreadsheet(book)['tabs'][0]
+    entry = tab['developerMetadata'][0]
+    twin = dict(entry, metadataId=entry['metadataId'] + 1000)
+    twin['metadataValue'] = entry['metadataValue'].split(' ')[0] + ' ' + 'f' * 24
+    tab['developerMetadata'].append(twin)
+    again = values.append_rows_once(clients, book, 'Log', [['a']], 'a')
+    assert again['already_appended'] is True
+    assert fake.cells(book, 'Log') == [['n'], ['a']]

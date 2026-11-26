@@ -1,5 +1,6 @@
 """Tools that read, write, append and clear cell values.
 """
+import hashlib
 import json
 from dataclasses import replace
 from typing import Literal
@@ -7,12 +8,15 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict
 from sheets_mcp import a1
 from sheets_mcp.formulas import refuse_url_functions
-from sheets_mcp.google import Clients, tab_properties
+from sheets_mcp.google import Clients, batch_update, get_spreadsheet
+from sheets_mcp.google import tab_properties
 
 CellValue = str | int | float | bool | None
 Render = Literal['values', 'formatted', 'formulas']
 
 PAGE_BYTES = 60_000
+APPEND_KEY_METADATA = 'sheets_mcp.append_key'
+APPEND_KEYS_KEPT = 300
 RENDER_OPTIONS = {
     'values': 'UNFORMATTED_VALUE',
     'formatted': 'FORMATTED_VALUE',
@@ -292,6 +296,99 @@ def append_rows(
         'updated_range': updates['updatedRange'],
         'updated_rows': updates.get('updatedRows', 0),
         }
+
+
+def raw_cell(value: CellValue) -> dict:
+    """The CellData that stores value as typed, so text is never parsed.
+    """
+    if value is None:
+        return {}
+    if isinstance(value, bool):
+        return {'userEnteredValue': {'boolValue': value}}
+    if isinstance(value, int | float):
+        return {'userEnteredValue': {'numberValue': value}}
+    return {'userEnteredValue': {'stringValue': value}}
+
+
+def append_rows_once(
+        clients: Clients,
+        spreadsheet_id: str,
+        tab: str,
+        rows: list[list[CellValue]],
+        append_key: str) -> dict:
+    """Add rows after a tab's last row with data, once per append_key.
+
+    Parameters
+    ----------
+    clients : Clients
+        Google clients.
+    spreadsheet_id : str
+    tab : str
+        Tab title, matched exactly.
+    rows : list of rows
+        Stored as typed, as append_rows with parse=False stores them, so a
+        string starting with '=' stays text. None leaves a cell empty.
+    append_key : str
+        Names this append, such as a batch id. A second call with a
+        key the tab already holds writes nothing.
+
+    Returns
+    -------
+    dict
+        'updated_rows', the count of rows written, and 'already_appended',
+        True when the key was found and nothing was written.
+
+    Notes
+    -----
+    - The tab keeps the last APPEND_KEYS_KEPT keys, so a key older than
+      that appends again.
+    - Two calls in flight at once with one key can both append.
+
+    Examples
+    --------
+    append_rows_once(spreadsheet_id='1AbC', tab='Log', rows=[['tue', 2]],
+                     append_key='run-2026-11-26')
+    -> {'updated_rows': 1, 'already_appended': False}
+    """
+    sheet_id = tab_properties(clients, spreadsheet_id, tab)['sheetId']
+    digest = hashlib.sha256(append_key.encode('utf-8')).hexdigest()[:24]
+    reply = get_spreadsheet(
+        clients, spreadsheet_id,
+        'sheets(properties.sheetId,'
+        'developerMetadata(metadataId,metadataKey,metadataValue))')
+    kept = []
+    for sheet in reply.get('sheets', []):
+        if sheet['properties'].get('sheetId', 0) != sheet_id:
+            continue
+        for entry in sheet.get('developerMetadata', []):
+            if entry.get('metadataKey') != APPEND_KEY_METADATA:
+                continue
+            sequence, kept_digest = entry['metadataValue'].split(' ', 1)
+            kept.append((int(sequence), kept_digest, entry['metadataId']))
+    if digest in {kept_digest for _, kept_digest, _ in kept}:
+        return {'updated_rows': 0, 'already_appended': True}
+    kept.sort()
+    # The rows and the key go in one batchUpdate, which Google applies
+    # whole or not at all, so a failed call leaves neither.
+    requests = [
+        {'appendCells': {
+            'sheetId': sheet_id,
+            'rows': [{'values': [raw_cell(value) for value in row]} for row in rows],
+            'fields': 'userEnteredValue',
+            }},
+        {'createDeveloperMetadata': {'developerMetadata': {
+            'metadataKey': APPEND_KEY_METADATA,
+            'metadataValue': f'{kept[-1][0] + 1 if kept else 1:012d} {digest}',
+            'location': {'sheetId': sheet_id},
+            'visibility': 'PROJECT',
+            }}},
+        ]
+    requests.extend(
+        {'deleteDeveloperMetadata': {'dataFilter': {'developerMetadataLookup': {
+            'metadataId': metadata_id}}}}
+        for _, _, metadata_id in kept[:max(0, len(kept) + 1 - APPEND_KEYS_KEPT)])
+    batch_update(clients, spreadsheet_id, requests)
+    return {'updated_rows': len(rows), 'already_appended': False}
 
 
 def clear_ranges(clients: Clients, spreadsheet_id: str, ranges: list[str]) -> dict:
