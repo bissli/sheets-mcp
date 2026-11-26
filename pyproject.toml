@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "sheets-mcp"
-version = "0.2.9"
+version = "0.3.0"
 description = "A general-purpose MCP server for Google Sheets."
 authors = ["bissli <bissli@xyz.org>"]
 license = "MIT"
